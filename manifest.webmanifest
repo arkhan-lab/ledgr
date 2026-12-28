@@ -1,0 +1,9 @@
+{
+  "name": "Ledgr test",
+  "short_name": "Ledgr test",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff"
+}

@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; manifest-src 'self'; connect-src https://api.dropboxapi.com https://content.dropboxapi.com; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Ledgr test">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Ledgr test</title>
+<!-- Spec 46, Phase 0. Throwaway page: signs in to Dropbox and reads one small test file. It never writes. -->
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0 auto; max-width: 560px; font: 16px/1.45 -apple-system, system-ui, sans-serif; color: #1c1c1e; background: #fff;
+         padding: calc(20px + env(safe-area-inset-top)) 18px calc(32px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 26px 0 8px; }
+  p { margin: 0 0 10px; }
+  button, a.btn { display: block; width: 100%; min-height: 48px; padding: 12px; margin: 0 0 10px; border: 0; border-radius: 10px;
+         font: 600 16px/24px -apple-system, system-ui, sans-serif; text-align: center; text-decoration: none; background: #0b5fd0; color: #fff; }
+  .plain { background: #e9e9ee !important; color: #1c1c1e !important; }
+  input { width: 100%; min-height: 48px; padding: 10px; margin: 0 0 10px; font-size: 16px; border: 1px solid #8e8e93; border-radius: 10px; }
+  .box { padding: 12px; margin: 0 0 12px; border-radius: 10px; background: #f2f2f7; overflow-wrap: anywhere; }
+  .good { background: #dff5e3; } .bad { background: #fde3e1; }
+  pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<h1>Ledgr test</h1>
+<p>Opened from: <b id="mode"></b></p>
+<div id="status" class="box" role="status">Starting…</div>
+
+<section id="signedOut" hidden>
+  <h2>Method A: sign in and come back</h2>
+  <button id="redirectBtn">Sign in to Dropbox</button>
+  <h2>Method B: copy a code</h2>
+  <p>Use this only if Method A fails.</p>
+  <a id="codeLink" class="btn plain" target="_blank" rel="noopener noreferrer">1. Get a code from Dropbox</a>
+  <input id="codeInput" placeholder="2. Paste the code here" aria-label="Code from Dropbox" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <button id="codeBtn" class="plain">3. Finish sign-in</button>
+</section>
+
+<section id="signedIn" hidden>
+  <h2>Test file</h2>
+  <div class="box"><pre id="file">Not read yet.</pre></div>
+  <button id="reloadBtn">Read the file again</button>
+  <button id="disconnectBtn" class="plain">Disconnect Dropbox</button>
+</section>
+
+<h2>Results</h2>
+<div class="box"><pre id="log"></pre></div>
+<button id="copyBtn" class="plain">Copy results</button>
+<p>Address to register in Dropbox:</p>
+<div class="box"><pre id="uri"></pre></div>
+
+<script>
+'use strict';
+const APP_KEY   = '5v3bpzr48lh7gq9';           // public identifier, not the app secret
+const TEST_FILE = 'phase0-test.json';          // the only file this page ever downloads
+const SCOPES    = 'files.content.read files.metadata.read';
+const REDIRECT  = location.origin + location.pathname.replace(/index\.html$/, '');
+const API = 'https://api.dropboxapi.com', CONTENT = 'https://content.dropboxapi.com';
+const K = { refresh: 'p0_refresh', method: 'p0_method', opens: 'p0_opens', redirect: 'p0_pending_redirect', code: 'p0_pending_code' };
+
+const $ = id => document.getElementById(id);
+const store = {
+  get: k => localStorage.getItem(k),
+  set: (k, v) => localStorage.setItem(k, v),
+  del: k => localStorage.removeItem(k)
+};
+const isHome = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+let accessToken = null;                        // memory only
+
+function log(text) {
+  $('log').textContent += new Date().toLocaleTimeString() + '  ' + text + '\n';
+}
+function status(text, kind) {
+  $('status').textContent = text;
+  $('status').className = 'box ' + (kind || '');
+  log(text);
+}
+function show(signedIn) {
+  $('signedIn').hidden = !signedIn;
+  $('signedOut').hidden = signedIn;
+}
+
+// ── PKCE ──
+const b64url = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const random = n => b64url(crypto.getRandomValues(new Uint8Array(n)));
+const challenge = async v => b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v))));
+
+async function authUrl(verifier, extra) {
+  return 'https://www.dropbox.com/oauth2/authorize?' + new URLSearchParams({
+    client_id: APP_KEY, response_type: 'code', token_access_type: 'offline', scope: SCOPES,
+    code_challenge_method: 'S256', code_challenge: await challenge(verifier), ...extra
+  });
+}
+
+// ── Dropbox calls ──
+class DropboxError extends Error {
+  constructor(message, httpStatus, code) { super(message); this.httpStatus = httpStatus; this.code = code; }
+}
+async function call(url, options) {
+  let res;
+  try { res = await fetch(url, options); }
+  catch (e) { throw new DropboxError('Could not reach Dropbox. Check the connection and try again.', 0, 'network'); }
+  if (res.ok) return res;
+  const body = await res.text();
+  let code = '';
+  try { const j = JSON.parse(body); code = typeof j.error === 'string' ? j.error : (j.error_summary || ''); } catch (e) { code = body.slice(0, 150); }
+  throw new DropboxError('Dropbox said no (' + res.status + (code ? ', ' + code : '') + ').', res.status, code);
+}
+async function token(params) {
+  const res = await call(API + '/oauth2/token', { method: 'POST', body: new URLSearchParams({ client_id: APP_KEY, ...params }) });
+  return res.json();
+}
+async function finishSignIn(code, verifier, method) {
+  const t = await token({ grant_type: 'authorization_code', code, code_verifier: verifier, ...(method === 'A' ? { redirect_uri: REDIRECT } : {}) });
+  if (!t.refresh_token) throw new Error('Dropbox did not return a lasting sign-in.');
+  accessToken = t.access_token;
+  store.set(K.refresh, t.refresh_token);
+  store.set(K.method, method);
+  store.set(K.opens, '0');
+  store.del(K.redirect); store.del(K.code);
+  log('Signed in with Method ' + method + '.');
+}
+const refresh = async () => {
+  accessToken = (await token({ grant_type: 'refresh_token', refresh_token: store.get(K.refresh) })).access_token;
+};
+
+async function readFile() {
+  const auth = { Authorization: 'Bearer ' + accessToken };
+  const post = (path, body) => call(API + path, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(r => r.json());
+  let page = await post('/2/files/list_folder', { path: '' });
+  let entries = page.entries;
+  while (page.has_more) {
+    page = await post('/2/files/list_folder/continue', { cursor: page.cursor });
+    entries = entries.concat(page.entries);
+  }
+  const f = entries.find(e => e['.tag'] === 'file' && e.name.toLowerCase() === TEST_FILE);
+  if (!f) {
+    $('file').textContent = 'Not found.';
+    throw new Error('Signed in, but ' + TEST_FILE + ' is not in the Dropbox app folder yet.');
+  }
+  // Download by id, so the header holds plain ASCII only.
+  const res = await call(CONTENT + '/2/files/download', { method: 'POST', headers: { ...auth, 'Dropbox-API-Arg': JSON.stringify({ path: f.id }) } });
+  const meta = JSON.parse(res.headers.get('dropbox-api-result') || 'null') || f;
+  const text = await res.text();
+  $('file').textContent = 'File: ' + meta.name + '\nrev: ' + meta.rev +
+    '\nLast changed: ' + new Date(meta.server_modified).toLocaleString() + '\n\n' + text.slice(0, 2000);
+  log('File read. rev ' + meta.rev + '.');
+}
+
+async function openSaved(reopened) {
+  show(true);
+  $('reloadBtn').disabled = true;
+  try {
+    if (reopened) {
+      const n = Number(store.get(K.opens) || 0) + 1;
+      store.set(K.opens, String(n));
+      log('Opened again (' + n + '), saved sign-in found, Method ' + store.get(K.method) + '.');
+    }
+    if (!accessToken) await refresh();
+    try { await readFile(); }
+    catch (e) {
+      if (e.httpStatus !== 401 || e.code.startsWith('missing_scope')) throw e;
+      await refresh(); await readFile();       // access token expired while the page was open
+    }
+    status(reopened ? 'PASS: still signed in, file read without signing in again.' : 'PASS: signed in and file read.', 'good');
+  } catch (e) {
+    if (e.code === 'invalid_grant') {
+      store.del(K.refresh); accessToken = null;
+      await showSignIn();
+      status('The Dropbox sign-in has ended. Sign in again.', 'bad');
+    } else status(e.message, 'bad');
+  } finally { $('reloadBtn').disabled = false; }
+}
+
+async function showSignIn() {
+  show(false);
+  // The link is ready before the tap (iPhone blocks pages opened late), and the
+  // verifier is saved so it survives the page being closed while the code is copied.
+  let v = store.get(K.code);
+  if (!v) { v = random(48); store.set(K.code, v); }
+  $('codeLink').href = await authUrl(v);
+}
+
+$('redirectBtn').onclick = async () => {
+  try {
+    const p = { verifier: random(48), state: random(16) };
+    store.set(K.redirect, JSON.stringify(p));
+    location.assign(await authUrl(p.verifier, { redirect_uri: REDIRECT, state: p.state }));
+  } catch (e) { status(e.message, 'bad'); }
+};
+$('codeBtn').onclick = async () => {
+  const code = $('codeInput').value.trim();
+  if (!code) return status('Paste the code from Dropbox first.', 'bad');
+  $('codeBtn').disabled = true;
+  try {
+    await finishSignIn(code, store.get(K.code), 'B');
+    $('codeInput').value = '';
+    await openSaved(false);
+  } catch (e) {
+    status('Method B failed: ' + e.message + ' Get a new code and try again.', 'bad');
+  } finally { $('codeBtn').disabled = false; }
+};
+$('reloadBtn').onclick = () => openSaved(false);
+$('disconnectBtn').onclick = async () => {
+  try {
+    if (!accessToken) await refresh();
+    await call(API + '/2/auth/token/revoke', { method: 'POST', headers: { Authorization: 'Bearer ' + accessToken } });
+  } catch (e) {
+    if (e.httpStatus !== 401 && e.code !== 'invalid_grant') return status('Not disconnected. ' + e.message, 'bad');
+  }
+  Object.values(K).forEach(store.del);
+  accessToken = null;
+  $('file').textContent = 'Not read yet.';
+  await showSignIn();
+  status('Disconnected. The Dropbox sign-in was removed from here.');
+};
+$('copyBtn').onclick = async () => {
+  const text = 'Opened from: ' + $('mode').textContent + '\n' + $('log').textContent + navigator.userAgent;
+  try { await navigator.clipboard.writeText(text); $('copyBtn').textContent = 'Copied'; }
+  catch (e) { $('copyBtn').textContent = 'Could not copy. Take a screenshot.'; }
+};
+
+(async () => {
+  $('mode').textContent = isHome ? 'Home Screen' : 'Browser';
+  $('uri').textContent = REDIRECT;
+  const q = new URLSearchParams(location.search);
+  if (location.search) history.replaceState(null, '', REDIRECT);   // keep the code out of the address and Home Screen icon
+  try {
+    if (q.has('code') || q.has('error')) {
+      const p = JSON.parse(store.get(K.redirect) || 'null');
+      if (!p || p.state !== q.get('state')) {
+        log('Method A came back, but not to the place it started from.');
+        if (!store.get(K.refresh)) {
+          await showSignIn();
+          return status('Method A failed: the sign-in returned to a different window. Try Method B.', 'bad');
+        }
+      } else if (q.has('error')) {
+        store.del(K.redirect);
+        await showSignIn();
+        return status('Method A was not completed: ' + (q.get('error_description') || q.get('error')), 'bad');
+      } else {
+        store.del(K.redirect);
+        try { await finishSignIn(q.get('code'), p.verifier, 'A'); }
+        catch (e) { await showSignIn(); return status('Method A failed: ' + e.message, 'bad'); }
+        return await openSaved(false);
+      }
+    }
+    if (store.get(K.refresh)) return await openSaved(true);
+    await showSignIn();
+    status('Not signed in on this ' + (isHome ? 'Home Screen app' : 'browser') + ' yet.');
+  } catch (e) { status('Something went wrong: ' + e.message, 'bad'); }
+})();
+</script>
+</body>
+</html>
