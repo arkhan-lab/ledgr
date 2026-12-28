@@ -1693,11 +1693,17 @@ input[type="checkbox"].toggle:checked::after { left: 19px; }
 .w-full { width: 100%; }
 .hidden { display: none !important; }
 
+/* Global: mobile tab bar hidden on desktop */
+#mobileTabBar { display: none; }
+/* filter-btn-row: transparent on desktop, flex row on mobile */
+.filter-btn-row { display: contents; }
+#mobileMoreBackdrop, #mobileMoreSheet { display: none; }
+
 /* ─── Mobile Read-Only Shell ─────────────────────────────────────────────────
    All new mobile rules in one block so they win the cascade.
    Use !important only where an inline style must be overridden (listed below).
    ─────────────────────────────────────────────────────────────────────────── */
-@media (max-width: 899px) and (pointer: coarse) {
+@media (max-width: 899px) and (pointer: coarse), (max-height: 500px) and (pointer: coarse) {
 
   /* §5.2 — safe area */
   html { -webkit-text-size-adjust: 100%; }
@@ -1951,11 +1957,6 @@ input[type="checkbox"].toggle:checked::after { left: 19px; }
   
 }
 
-/* Global: mobile tab bar hidden on desktop */
-#mobileTabBar { display: none; }
-/* filter-btn-row: transparent on desktop, flex row on mobile */
-.filter-btn-row { display: contents; }
-#mobileMoreBackdrop, #mobileMoreSheet { display: none; }
 </style>
 </head>
 <body>
@@ -5137,7 +5138,7 @@ function showToast(message, type = 'green', icon = null, buttons = '', opts = {}
 }
 
 // ─── Mobile mode detection ────────────────────────────────────────────────────
-const MQ_MOBILE = window.matchMedia('(max-width: 899px) and (pointer: coarse)');
+const MQ_MOBILE = window.matchMedia('(max-width: 899px) and (pointer: coarse), (max-height: 500px) and (pointer: coarse)');
 
 // View choices (theme, Core/Total, chart styles) are kept in the data file. A phone is view-only,
 // so there they last until the page closes or another file is opened, and the data stays as it was.
@@ -5722,8 +5723,8 @@ async function lockApp() {
   locking = true;
   if (!MQ_MOBILE.matches) await dataWrites;   // a phone never writes, and is wiped at once
   let copy = '';
-  if (unsavedChanges) await saveData({ ask: false });
-  if (unsavedChanges && saveBlocked) {   // never over a newer file: keep this version as a separate, encrypted one
+  if (unsavedChanges && !MQ_MOBILE.matches) await saveData({ ask: false });
+  if (unsavedChanges && (saveBlocked || MQ_MOBILE.matches)) {   // never over a newer file: keep this version as a separate, encrypted one
     try { copy = await saveDatedCopy(); markSaved(); } catch (err) { console.error(err); }
   }
   if (unsavedChanges) {
@@ -5731,7 +5732,7 @@ async function lockApp() {
     showToast('Ledgr was not locked, because your changes could not be saved.', 'red', null, '', { sticky: true });
     return;
   }
-  const was = { handle: fileHandle, dropbox: !!dropboxFile, copy };
+  const was = { handle: fileHandle, dropbox: !!dropboxFile, copy, changed: saveBlocked };
   document.body.replaceChildren();
   appData = fileLock = fileHandle = dropboxFile = dropboxAccess = null;
   // Only which file it was, never its content, so that Unlock can open it again
@@ -5762,7 +5763,7 @@ async function showLockedNotice() {
   const path = was.dropbox && dropboxOn() ? dropboxSaved().path : '';
   document.getElementById('lockedNotice').style.display = '';
   document.getElementById('lockedHint').textContent = was.copy
-    ? `The data file had changed outside Ledgr, so it was left alone. Your unsaved changes were downloaded as ${was.copy}.`
+    ? `${was.changed ? 'The data file had changed outside Ledgr, so it was left alone. ' : ''}Your unsaved changes were downloaded as ${was.copy}.`
     : was.handle || path ? '' : 'Open your data file to continue.';
   if (path) {
     btn.style.display = '';
